@@ -31,23 +31,23 @@ function getCentsOffset(sungFreq, targetFreq) {
 //  pitch_karaoke_v2.py 設定パラメータ
 // =====================================================
 const PK_WINDOW = 0.08;
-const PK_CLARITY_THRESHOLD = 0.50; // 0.65 → 0.50 に下げて声を途切れにくくする
+const PK_CLARITY_THRESHOLD = 0.45; // 0.65 → 0.50 に下げて声を途切れにくくする
 const PK_FMIN = 80;
 const PK_FMAX = 850;               // 1000 → 850 に下げて高い倍音の誤検出を減らす
 const PK_BAND_LO = 70;
 const PK_BAND_HI = 1000;           // 1200 → 1000 に調整
 
 const PK_CALIB_SEC = 1.0;
-const PK_NOISE_MARGIN = 1.4;       // 2.0 → 1.4 に下げて小さい声もキープする
+const PK_NOISE_MARGIN = 1.3;       // 2.0 → 1.4 に下げて小さい声もキープする
 const PK_MIN_VOL_THRESHOLD = 0.00002;
 const PK_MAX_VOL_THRESHOLD = 0.015;
-const PK_HYST = 0.45;              // 0.6 → 0.45 に下げて一度出た声を最後まで維持する
-const PK_MIN_VOICED_FRAMES = 2;    // 3 → 2 に下げて反応を早くする
+const PK_HYST = 0.40;              // 0.6 → 0.45 に下げて一度出た声を最後まで維持する
+const PK_MIN_VOICED_FRAMES = 1;    // 3 → 2 に下げて反応を早くする
 
-const PK_MEDIAN_N = 7;             // 5 → 7 に増やして突発的な上下飛びを吸収
-const PK_EMA_ALPHA = 0.25;         // 0.4 → 0.25 に下げて横線を滑らかにキープ
-const PK_JUMP_SEMI = 3.5;          // 1.5 → 3.5 に上げて倍音による瞬間ジャンプを無視
-const PK_MAX_MISS = 15;
+const PK_MEDIAN_N = 9;             // 5 → 7 に増やして突発的な上下飛びを吸収
+const PK_EMA_ALPHA = 0.18;         // 0.4 → 0.25 に下げて横線を滑らかにキープ
+const PK_JUMP_SEMI = 4.0;          // 1.5 → 3.5 に上げて倍音による瞬間ジャンプを無視
+const PK_MAX_MISS = 20;
 
 const PK_FULL_SCORE_CENTS = 40;
 const PK_ZERO_SCORE_CENTS = 120;
