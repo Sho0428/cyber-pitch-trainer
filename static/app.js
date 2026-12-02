@@ -45,13 +45,13 @@ const PK_HYST = 0.6;
 const PK_MIN_VOICED_FRAMES = 3;
 
 const PK_MEDIAN_N = 5;
-const PK_EMA_ALPHA = 0.4;
-const PK_JUMP_SEMI = 1.5;
-const PK_MAX_MISS = 6;
+const PK_EMA_ALPHA = 0.25;
+const PK_JUMP_SEMI = 2.0;
+const PK_MAX_MISS = 10;
 
-const PK_FULL_SCORE_CENTS = 25;
-const PK_ZERO_SCORE_CENTS = 100;
-const PK_ONSET_GRACE = 0.10;
+const PK_FULL_SCORE_CENTS = 40;
+const PK_ZERO_SCORE_CENTS = 120;
+const PK_ONSET_GRACE = 0.18;
 const PK_DEFAULT_LATENCY = 0.15;
 
 let songs = [];
