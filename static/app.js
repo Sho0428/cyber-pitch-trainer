@@ -5,14 +5,20 @@ function freqToMidi(freq) {
     return Math.round(69 + 12 * Math.log2(freq / 440));
 }
 
+function freqToMidiFloat(freq) {
+    if (!freq || freq <= 0 || !isFinite(freq)) return null;
+    return 69 + 12 * Math.log2(freq / 440);
+}
+
 function midiToFreq(midi) {
     return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
 function midiToNoteName(midi) {
-    if (!midi) return '--';
-    const name = NOTE_NAMES[midi % 12];
-    const octave = Math.floor(midi / 12) - 1;
+    if (midi === null || midi === undefined) return '--';
+    const m = Math.round(midi);
+    const name = NOTE_NAMES[((m % 12) + 12) % 12];
+    const octave = Math.floor(m / 12) - 1;
     return name + octave;
 }
 
@@ -20,6 +26,33 @@ function getCentsOffset(sungFreq, targetFreq) {
     if (!sungFreq || !targetFreq) return 0;
     return Math.floor(1200 * Math.log2(sungFreq / targetFreq));
 }
+
+// =====================================================
+//  pitch_karaoke_v2.py 設定パラメータ
+// =====================================================
+const PK_WINDOW = 0.08;
+const PK_CLARITY_THRESHOLD = 0.65;
+const PK_FMIN = 80;
+const PK_FMAX = 1000;
+const PK_BAND_LO = 70;
+const PK_BAND_HI = 1200;
+
+const PK_CALIB_SEC = 1.0;
+const PK_NOISE_MARGIN = 2.0;
+const PK_MIN_VOL_THRESHOLD = 0.00003;
+const PK_MAX_VOL_THRESHOLD = 0.02;
+const PK_HYST = 0.6;
+const PK_MIN_VOICED_FRAMES = 3;
+
+const PK_MEDIAN_N = 5;
+const PK_EMA_ALPHA = 0.4;
+const PK_JUMP_SEMI = 1.5;
+const PK_MAX_MISS = 6;
+
+const PK_FULL_SCORE_CENTS = 25;
+const PK_ZERO_SCORE_CENTS = 100;
+const PK_ONSET_GRACE = 0.10;
+const PK_DEFAULT_LATENCY = 0.15;
 
 let songs = [];
 let currentSong = null;
@@ -35,15 +68,13 @@ let audioCtx = null;
 let analyser = null;
 let micStream = null;
 let isMicActive = false;
-let pitchyDetector = null;
-let noiseGateThreshold = 0.012;
+let noiseGateThreshold = 0.005; // 自動キャリブレーションで更新される足切り音量
 
 let synthOsc = null;
 let guideGain = null;
-let guideSoundEnabled = true; // 初期ON（Option A）
+let guideSoundEnabled = true;
 let currentWaveform = 'piano';
 
-let pianoInstrument = null;
 let lastPlayedNoteId = null;
 let activePianoNodes = [];
 
@@ -51,21 +82,39 @@ let currentSungFreq = 0;
 let currentSungMidi = null;
 let currentClarity = 0;
 
+// pitch_karaoke_v2 状態変数
+let pkLatency = PK_DEFAULT_LATENCY;
+let pkRawQueue = [];
+let pkSmoothMidi = null;
+let pkRawMidi = null;
+let pkMiss = 0;
+let pkRun = 0;
+
+let pkCalibrating = false;
+let pkCalibVals = [];
+let pkCalibUntil = 0;
+let pkCalibWarn = false;
+
+let pkTotalSum = 0.0;
+let pkTotalCnt = 0;
+let pkRecordedFrames = []; // { ts, smooth, raw }
+let pkNoteStats = [];      // 各音符の { sum, cnt, tech }
+let pkLastFit = null;
+
 let userPitchBlocks = [];
 
 let currentScore = 0;
 let totalFramesEvaluated = 0;
 let perfectHits = 0;
 let goodHits = 0;
-let totalCentsDiff = 0;
 
 let techVibratoCount = 0;
 let techLongToneCount = 0;
 let techSlideUpCount = 0;
 let techFallCount = 0;
 
-let pitchBufferForTech = [];
-let longToneFrames = 0;
+// 簡易FFT用キャッシュ
+let bandpassFilterCache = { n: 0, sr: 0, mask: null };
 
 window.onload = async () => {
     if (window.location.protocol === 'file:') {
@@ -73,28 +122,80 @@ window.onload = async () => {
         if (warn) warn.classList.remove('hidden');
     }
 
+    setupKeyboardShortcuts();
     await loadSongsJson();
     initCanvas();
     requestAnimationFrame(gameLoop);
 };
 
-// JSONファイルから曲データをロードする関数
+function setupKeyboardShortcuts() {
+    window.addEventListener('keydown', (e) => {
+        if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+        if (e.code === 'Space') {
+            e.preventDefault();
+            togglePlay();
+        } else if (e.code === 'ArrowUp') {
+            e.preventDefault();
+            adjustLatency(0.02);
+        } else if (e.code === 'ArrowDown') {
+            e.preventDefault();
+            adjustLatency(-0.02);
+        } else if (e.key === 'n' || e.key === 'N') {
+            startNoiseCalibration();
+        } else if (e.key === 'g' || e.key === 'G') {
+            toggleGuideSound();
+        } else if (e.key === 'k' || e.key === 'K') {
+            applyRecommendedFit();
+        }
+    });
+}
+
+function adjustLatency(delta) {
+    pkLatency = Math.max(0.0, Math.min(0.6, +(pkLatency + delta).toFixed(2)));
+    const el = document.getElementById('latencyDisplay');
+    if (el) el.innerText = `遅延:${Math.round(pkLatency * 1000)}ms`;
+}
+
+function startNoiseCalibration() {
+    if (!isMicActive) {
+        showCustomToast("MIC OFF", "先にマイクをONにしてください。");
+        return;
+    }
+    pkCalibrating = true;
+    pkCalibWarn = false;
+    pkCalibVals = [];
+    pkCalibUntil = performance.now() + (0.3 + PK_CALIB_SEC) * 1000;
+    showCustomToast("NOISE CALIBRATION", "ノイズ測定中… 1秒間静かにしてください");
+}
+
+function applyRecommendedFit() {
+    if (!pkLastFit) return;
+    keyTranspose = pkLastFit.shift;
+    pkLatency = pkLastFit.latency;
+    const keyDisplay = document.getElementById('keyDisplay');
+    if (keyDisplay) keyDisplay.innerText = `KEY: ${keyTranspose > 0 ? '+' : ''}${keyTranspose}`;
+    const latDisplay = document.getElementById('latencyDisplay');
+    if (latDisplay) latDisplay.innerText = `遅延:${Math.round(pkLatency * 1000)}ms`;
+    pkLastFit = null;
+    closeScoreModal();
+    stopSong();
+    showCustomToast("APPLIED", `推奨設定（KEY: ${keyTranspose >= 0 ? '+' : ''}${keyTranspose} / 遅延: ${Math.round(pkLatency * 1000)}ms）を適用しました。`);
+}
+
+// JSONファイルから曲データをロード
 async function loadSongsJson() {
     try {
         const response = await fetch('/songs.json');
         if (response.ok) {
             songs = await response.json();
-            populateSongSelect(); // まずドロップダウンを生成
+            populateSongSelect();
             if (songs.length > 0) {
-                currentSong = songs[0];
+                changeSong(0);
             }
-        } else {
-            console.warn("songs.json の読み込みに失敗しました。");
         }
     } catch (error) {
         console.error("songs.json 取得エラー:", error);
     }
-    populateSongSelect();
 }
 
 function populateSongSelect() {
@@ -112,7 +213,7 @@ function populateSongSelect() {
 function changeSong(index) {
     stopSong();
     currentSong = songs[index];
-    if (currentSong.audio_url) {
+    if (currentSong && currentSong.audio_url) {
         audioPlayer.src = currentSong.audio_url;
     } else {
         audioPlayer.src = '';
@@ -121,6 +222,15 @@ function changeSong(index) {
     if (bpmSlider) bpmSlider.value = currentSong.bpm || 120;
     const bpmDisplay = document.getElementById('bpmDisplay');
     if (bpmDisplay) bpmDisplay.innerText = currentSong.bpm || 120;
+    resetNoteStats();
+}
+
+function resetNoteStats() {
+    if (!currentSong || !currentSong.notes) {
+        pkNoteStats = [];
+        return;
+    }
+    pkNoteStats = currentSong.notes.map(() => ({ sum: 0.0, cnt: 0, tech: {} }));
 }
 
 function changeKey(delta) {
@@ -171,7 +281,7 @@ function changeWaveform(wave) {
 function updateNoiseGate(val) {
     noiseGateThreshold = parseFloat(val);
     const gateVal = document.getElementById('noiseGateVal');
-    if (gateVal) gateVal.innerText = val;
+    if (gateVal) gateVal.innerText = noiseGateThreshold.toFixed(4);
 }
 
 function stopWebAudioPiano(fadeTime = 0.08) {
@@ -189,7 +299,8 @@ function stopWebAudioPiano(fadeTime = 0.08) {
 }
 
 function playWebAudioPiano(midiNote, duration) {
-    if (!audioCtx) return;if (audioCtx.state === 'suspended') {
+    if (!audioCtx) return;
+    if (audioCtx.state === 'suspended') {
         audioCtx.resume();
     }
     stopWebAudioPiano(0.05);
@@ -198,12 +309,11 @@ function playWebAudioPiano(midiNote, duration) {
     const freq = midiToFreq(midiNote);
     const noteDur = Math.max(0.15, duration);
 
-    // ピアノ特有の倍音構成（基音 + 2倍音 + 3倍音 + 打弦アタック音）
     const partials = [
         { ratio: 1, type: 'triangle', amp: 0.32, decay: noteDur + 0.6 },
         { ratio: 2, type: 'sine',     amp: 0.14, decay: noteDur * 0.7 + 0.3 },
         { ratio: 3, type: 'sine',     amp: 0.06, decay: noteDur * 0.4 + 0.15 },
-        { ratio: 4, type: 'sine',     amp: 0.025, decay: 0.12 } // ハンマー打鍵の輪郭
+        { ratio: 4, type: 'sine',     amp: 0.025, decay: 0.12 }
     ];
 
     partials.forEach(p => {
@@ -213,7 +323,6 @@ function playWebAudioPiano(midiNote, duration) {
         osc.type = p.type;
         osc.frequency.setValueAtTime(freq * p.ratio, now);
 
-        // ピアノ特有の急速アタック＆指数減衰エンベロープ
         gain.gain.setValueAtTime(0.0001, now);
         gain.gain.linearRampToValueAtTime(p.amp, now + 0.012);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + p.decay);
@@ -234,7 +343,7 @@ async function initAudio() {
     try {
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 2048;
+        analyser.fftSize = 4096;
 
         synthOsc = audioCtx.createOscillator();
         guideGain = audioCtx.createGain();
@@ -243,14 +352,6 @@ async function initAudio() {
         synthOsc.connect(guideGain);
         guideGain.connect(audioCtx.destination);
         synthOsc.start();
-
-        // ★追加：グランドピアノ音源のロード
-        if (window.Soundfont) {
-            Soundfont.instrument(audioCtx, 'acoustic_grand_piano').then(piano => {
-                pianoInstrument = piano;
-                console.log("Grand Piano 音源のロード完了");
-            }).catch(err => console.warn("Pianoロードエラー:", err));
-        }
     } catch (e) {
         console.error("AudioContext 初期化エラー:", e);
     }
@@ -264,7 +365,14 @@ async function toggleMicrophone() {
 
     if (!isMicActive) {
         try {
-            micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            // 生の音声に近づけるためブラウザの自動ノイズ抑制・AGCをオフ
+            micStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false
+                }
+            });
             const micSource = audioCtx.createMediaStreamSource(micStream);
             micSource.connect(analyser);
 
@@ -276,6 +384,9 @@ async function toggleMicrophone() {
                 micText.innerText = "MIC: ACTIVE";
                 micText.className = "text-[10px] font-mono text-neonGreen";
             }
+
+            // pitch_karaoke_v2 同様、起動直後に周囲ノイズ測定を実行
+            startNoiseCalibration();
         } catch (err) {
             showCustomToast("MICROPHONE ERROR", "マイクへのアクセスに失敗しました: " + err.message);
         }
@@ -284,6 +395,7 @@ async function toggleMicrophone() {
             micStream.getTracks().forEach(track => track.stop());
         }
         isMicActive = false;
+        pkCalibrating = false;
         const micDot = document.getElementById('micDot');
         const micText = document.getElementById('micText');
         if (micDot) micDot.className = "w-2 h-2 rounded-full bg-red-500";
@@ -294,82 +406,253 @@ async function toggleMicrophone() {
     }
 }
 
-function detectPitch() {
-    if (!analyser || !isMicActive) return { freq: 0, clarity: 0, rms: 0 };
+// =====================================================
+//  pitch_karaoke_v2.py 移植: バンドパス・ピッチ検出・スムージング
+// =====================================================
+function bandpassFFT(x, sr) {
+    // 2のべき乗サイズにゼロパディングしてFFTバンドパス (70Hz〜1200Hz)
+    let N = 1;
+    while (N < x.length) N <<= 1;
 
-    const buffer = new Float32Array(analyser.fftSize);
-    analyser.getFloatTimeDomainData(buffer);
+    const re = new Float64Array(N);
+    const im = new Float64Array(N);
+    for (let i = 0; i < x.length; i++) re[i] = x[i];
 
-    let sumSquare = 0;
-    for (let i = 0; i < buffer.length; i++) {
-        sumSquare += buffer[i] * buffer[i];
-    }
-    const rms = Math.sqrt(sumSquare / buffer.length);
+    fftInPlace(re, im, false);
 
-    if (rms < noiseGateThreshold) {
-        return { freq: 0, clarity: 0, rms };
-    }
-
-    let pitch = 0, clarity = 0;
-
-    try {
-        if (window.Pitchy && window.Pitchy.PitchDetector) {
-            if (!pitchyDetector) {
-                pitchyDetector = window.Pitchy.PitchDetector.forFloat32Array(analyser.fftSize);
-                pitchyDetector.minVolumeDecibels = -40;
-            }
-            const [p, c] = pitchyDetector.findPitch(buffer, audioCtx.sampleRate);
-            pitch = p;
-            clarity = c;
+    const df = sr / N;
+    for (let k = 0; k < N; k++) {
+        const freq = k <= N / 2 ? k * df : (N - k) * df;
+        if (freq < PK_BAND_LO || freq > PK_BAND_HI) {
+            re[k] = 0;
+            im[k] = 0;
         }
-    } catch (err) {}
-
-    if (!pitch || clarity < 0.6) {
-        pitch = autoCorrelate(buffer, audioCtx.sampleRate);
-        clarity = pitch > 0 ? 0.85 : 0;
     }
 
-    return { freq: pitch, clarity, rms };
+    fftInPlace(re, im, true);
+    const out = new Float32Array(x.length);
+    for (let i = 0; i < x.length; i++) out[i] = re[i];
+    return out;
 }
 
-function autoCorrelate(buf, sampleRate) {
-    const SIZE = buf.length;
-    let r1 = 0, r2 = SIZE - 1;
-    const thres = 0.2;
-    for (let i = 0; i < SIZE / 2; i++) {
-        if (Math.abs(buf[i]) < thres) { r1 = i; break; }
+function fftInPlace(re, im, invert) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) {
+        let bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            [re[i], re[j]] = [re[j], re[i]];
+            [im[i], im[j]] = [im[j], im[i]];
+        }
     }
-    for (let i = 1; i < SIZE / 2; i++) {
-        if (Math.abs(buf[SIZE - i]) < thres) { r2 = SIZE - i; break; }
+    for (let len = 2; len <= n; len <<= 1) {
+        const ang = (2 * Math.PI / len) * (invert ? -1 : 1);
+        const wlenRe = Math.cos(ang);
+        const wlenIm = Math.sin(ang);
+        for (let i = 0; i < n; i += len) {
+            let wRe = 1, wIm = 0;
+            for (let j = 0; j < len / 2; j++) {
+                const uRe = re[i + j], uIm = im[i + j];
+                const vRe = re[i + j + len / 2] * wRe - im[i + j + len / 2] * wIm;
+                const vIm = re[i + j + len / 2] * wIm + im[i + j + len / 2] * wRe;
+                re[i + j] = uRe + vRe;
+                im[i + j] = uIm + vIm;
+                re[i + j + len / 2] = uRe - vRe;
+                im[i + j + len / 2] = uIm - vIm;
+                const nextWRe = wRe * wlenRe - wIm * wlenIm;
+                wIm = wRe * wlenIm + wIm * wlenRe;
+                wRe = nextWRe;
+            }
+        }
+    }
+    if (invert) {
+        for (let i = 0; i < n; i++) {
+            re[i] /= n;
+            im[i] /= n;
+        }
+    }
+}
+
+function detectPitchV2(rawSignal, sr, volThr) {
+    // DCオフセット除去 & バンドパス
+    let mean = 0;
+    for (let i = 0; i < rawSignal.length; i++) mean += rawSignal[i];
+    mean /= rawSignal.length;
+
+    const centered = new Float32Array(rawSignal.length);
+    for (let i = 0; i < rawSignal.length; i++) centered[i] = rawSignal[i] - mean;
+
+    const x = bandpassFFT(centered, sr);
+
+    let sumSq = 0;
+    for (let i = 0; i < x.length; i++) sumSq += x[i] * x[i];
+    const rms = Math.sqrt(sumSq / x.length);
+
+    if (rms < volThr) {
+        return { freq: null, clarity: 0.0, rms };
     }
 
-    const cBuf = buf.slice(r1, r2);
-    const c = new Float32Array(cBuf.length);
-    for (let i = 0; i < cBuf.length; i++) {
-        for (let j = 0; j < cBuf.length - i; j++) {
-            c[i] += cBuf[j] * cBuf[j + i];
+    const n = x.length;
+    const lo = Math.floor(sr / PK_FMAX);
+    const hi = Math.min(Math.floor(sr / PK_FMIN), n - 2);
+    if (hi - lo < 3) {
+        return { freq: null, clarity: 0.0, rms };
+    }
+
+    // FFT自己相関 (2*n ゼロパディング)
+    let N = 1;
+    while (N < 2 * n) N <<= 1;
+    const re = new Float64Array(N);
+    const im = new Float64Array(N);
+    for (let i = 0; i < n; i++) re[i] = x[i];
+
+    fftInPlace(re, im, false);
+    for (let k = 0; k < N; k++) {
+        const magSq = re[k] * re[k] + im[k] * im[k];
+        re[k] = magSq;
+        im[k] = 0;
+    }
+    fftInPlace(re, im, true);
+
+    const r0 = re[0] + 1e-12;
+    const corr = new Float64Array(n);
+    for (let i = 0; i < n; i++) corr[i] = re[i] / r0;
+
+    let maxv = -1;
+    let maxIdx = lo;
+    for (let lag = lo; lag < hi; lag++) {
+        if (corr[lag] > maxv) {
+            maxv = corr[lag];
+            maxIdx = lag;
         }
     }
 
-    let d = 0;
-    while (c[d] > c[d + 1]) d++;
-    let maxval = -1, maxpos = -1;
-    for (let i = d; i < cBuf.length; i++) {
-        if (c[i] > maxval) {
-            maxval = c[i];
-            maxpos = i;
+    if (maxv < PK_CLARITY_THRESHOLD) {
+        return { freq: null, clarity: maxv, rms };
+    }
+
+    // 最初の有効ピーク探索 (thr = 0.9 * maxv)
+    const thr = 0.9 * maxv;
+    let idx = maxIdx;
+    for (let lag = lo + 1; lag < hi - 1; lag++) {
+        if (corr[lag] >= thr && corr[lag] >= corr[lag - 1] && corr[lag] >= corr[lag + 1]) {
+            idx = lag;
+            break;
         }
     }
 
-    let T0 = maxpos;
-    if (T0 === -1 || T0 === 0) return 0;
+    // 放物線補間
+    const a = corr[idx - 1], b = corr[idx], c = corr[idx + 1];
+    const denom = a - 2 * b + c;
+    let shift = denom < 0 ? 0.5 * (a - c) / denom : 0.0;
+    shift = Math.max(-0.5, Math.min(0.5, shift));
+    const lag = idx + shift;
+    const f = sr / lag;
 
-    const x1 = c[T0 - 1], x2 = c[T0], x3 = c[T0 + 1];
-    const a = (x1 + x3 - 2 * x2) / 2;
-    const b = (x3 - x1) / 2;
-    if (a !== 0) T0 = T0 - b / (2 * a);
+    if (!isFinite(f) || f < PK_FMIN * 0.9 || f > PK_FMAX * 1.1) {
+        return { freq: null, clarity: maxv, rms };
+    }
+    return { freq: f, clarity: maxv, rms };
+}
 
-    return sampleRate / T0;
+// スムージング: [smoothMidi, rawMidi] を返す
+function smoothPitchV2(f) {
+    if (f === null || f <= 0 || !isFinite(f)) {
+        pkMiss++;
+        if (pkMiss <= PK_MAX_MISS && pkSmoothMidi !== null) {
+            return [pkSmoothMidi, null];
+        }
+        pkRawQueue = [];
+        pkSmoothMidi = null;
+        pkRun = 0;
+        return [null, null];
+    }
+
+    pkMiss = 0;
+    pkRun++;
+    const m = freqToMidiFloat(f);
+    pkRawQueue.push(m);
+    if (pkRawQueue.length > PK_MEDIAN_N) pkRawQueue.shift();
+
+    if (pkSmoothMidi === null && pkRun < PK_MIN_VOICED_FRAMES) {
+        return [null, null];
+    }
+
+    const sorted = [...pkRawQueue].sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length / 2)];
+
+    if (pkSmoothMidi === null || Math.abs(med - pkSmoothMidi) > PK_JUMP_SEMI) {
+        pkSmoothMidi = med;
+    } else {
+        pkSmoothMidi += PK_EMA_ALPHA * (med - pkSmoothMidi);
+    }
+    return [pkSmoothMidi, m];
+}
+
+function detectPitch() {
+    if (!analyser || !isMicActive || !audioCtx) {
+        return { freq: 0, clarity: 0, rms: 0, smooth: null, raw: null };
+    }
+
+    const sr = audioCtx.sampleRate;
+    const winSamples = Math.min(analyser.fftSize, Math.floor(sr * PK_WINDOW));
+    const fullBuf = new Float32Array(analyser.fftSize);
+    analyser.getFloatTimeDomainData(fullBuf);
+    const slice = fullBuf.slice(fullBuf.length - winSamples);
+
+    const thr = pkCalibrating ? 1e9 : noiseGateThreshold * (pkSmoothMidi !== null ? PK_HYST : 1.0);
+    const res = detectPitchV2(slice, sr, thr);
+
+    if (pkCalibrating) {
+        const now = performance.now();
+        if (now >= pkCalibUntil - PK_CALIB_SEC * 1000) {
+            pkCalibVals.push(res.rms);
+        }
+        if (now >= pkCalibUntil) {
+            pkCalibVals.sort((a, b) => a - b);
+            const floor = pkCalibVals.length > 0 ? pkCalibVals[Math.floor(pkCalibVals.length * 0.9)] : 0.0;
+            const want = Math.max(PK_MIN_VOL_THRESHOLD, floor * PK_NOISE_MARGIN);
+            pkCalibWarn = want > PK_MAX_VOL_THRESHOLD;
+            noiseGateThreshold = Math.min(PK_MAX_VOL_THRESHOLD, want);
+
+            const gateSlider = document.getElementById('noiseGateSlider');
+            const gateVal = document.getElementById('noiseGateVal');
+            if (gateSlider) gateSlider.value = noiseGateThreshold;
+            if (gateVal) gateVal.innerText = noiseGateThreshold.toFixed(4);
+
+            pkCalibrating = false;
+            closeCustomToast();
+            if (pkCalibWarn) {
+                showCustomToast("CALIBRATION WARNING", "ノイズ測定中に大きな音が入りました。Nキーで測り直すと確実です。");
+            }
+        }
+        pkSmoothMidi = null;
+        pkRawMidi = null;
+        return { freq: 0, clarity: 0, rms: res.rms, smooth: null, raw: null };
+    }
+
+    const [sm, raw] = smoothPitchV2(res.freq);
+    pkSmoothMidi = sm;
+    pkRawMidi = raw;
+
+    return {
+        freq: sm !== null ? midiToFreq(sm) : 0,
+        clarity: res.clarity,
+        rms: res.rms,
+        smooth: sm,
+        raw: raw
+    };
+}
+
+function foldDiff(m, target) {
+    return ((((m - target + 6.0) % 12.0) + 12.0) % 12.0) - 6.0;
+}
+
+function pkFrameScore(absCents) {
+    if (absCents <= PK_FULL_SCORE_CENTS) return 1.0;
+    if (absCents >= PK_ZERO_SCORE_CENTS) return 0.0;
+    return 1.0 - (absCents - PK_FULL_SCORE_CENTS) / (PK_ZERO_SCORE_CENTS - PK_FULL_SCORE_CENTS);
 }
 
 /* API Integration (URL & File Loading) */
@@ -509,11 +792,21 @@ function stopSong() {
     totalFramesEvaluated = 0;
     perfectHits = 0;
     goodHits = 0;
-    totalCentsDiff = 0;
     techVibratoCount = 0;
     techLongToneCount = 0;
     techSlideUpCount = 0;
     techFallCount = 0;
+
+    pkRawQueue = [];
+    pkSmoothMidi = null;
+    pkRawMidi = null;
+    pkMiss = 0;
+    pkRun = 0;
+    pkTotalSum = 0.0;
+    pkTotalCnt = 0;
+    pkRecordedFrames = [];
+    pkLastFit = null;
+    resetNoteStats();
 
     const playIcon = document.getElementById('playIcon');
     const playText = document.getElementById('playText');
@@ -532,139 +825,195 @@ function gameLoop(timestamp) {
     const deltaTime = (timestamp - lastTimestamp) / 1000;
     lastTimestamp = timestamp;
 
+    const pitchData = detectPitch();
+    currentSungFreq = pitchData.freq;
+    currentSungMidi = pitchData.smooth !== null ? Math.round(pitchData.smooth) : null;
+    currentClarity = pitchData.clarity;
+
     if (isPlaying) {
         if (currentSong && currentSong.audio_url) {
             songTime = audioPlayer.currentTime;
         } else {
             songTime += deltaTime;
         }
+
+        pkRecordedFrames.push({
+            ts: songTime,
+            smooth: pitchData.smooth,
+            raw: pitchData.raw
+        });
+
         evaluatePerformance();
 
         const maxTime = (currentSong && currentSong.notes && currentSong.notes.length > 0)
-            ? currentSong.notes[currentSong.notes.length - 1].time + currentSong.notes[currentSong.notes.length - 1].duration + 1.5 
+            ? currentSong.notes[currentSong.notes.length - 1].time + currentSong.notes[currentSong.notes.length - 1].duration + 0.8
             : 15;
-        
+
         if (songTime >= maxTime) {
             pauseSong();
             showScoreModal();
         }
     }
 
-    const pitchData = detectPitch();
-    currentSungFreq = pitchData.freq;
-    currentSungMidi = freqToMidi(currentSungFreq);
-    currentClarity = pitchData.clarity;
-
+    // 対数目盛の入力レベルメーター (pitch_karaoke_v2.py lvl関数準拠)
     const vuBar = document.getElementById('vuMeterBar');
     if (vuBar) {
-        const vuPercent = Math.min(100, Math.max(0, pitchData.rms * 1600));
-        vuBar.style.width = `${vuPercent}%`;
+        const lvl = Math.min(Math.max((Math.log10(Math.max(pitchData.rms, 1e-9)) + 5.0) / 5.0, 0.0), 1.0);
+        vuBar.style.width = `${lvl * 100}%`;
     }
 
-    if (isPlaying && currentSungFreq > 0 && currentSungMidi) {
-        recordUserPitchBlock(songTime, currentSungMidi, currentSungFreq);
-        detectVocalTechniques(currentSungFreq);
+    if (isPlaying && pitchData.smooth !== null) {
+        recordUserPitchBlock(songTime - pkLatency, pitchData.smooth, currentSungFreq);
     }
 
     renderPianoRoll();
     requestAnimationFrame(gameLoop);
 }
 
-function recordUserPitchBlock(time, midi, freq) {
+function recordUserPitchBlock(time, smoothMidi, freq) {
+    // オクターブ補正した表示位置をお手本に合わせる
+    let displayMidi = smoothMidi;
+    if (currentSong && currentSong.notes) {
+        const nearNote = findNearestNote(time);
+        if (nearNote) {
+            const targetMidi = nearNote.note.midi + keyTranspose;
+            displayMidi = targetMidi + foldDiff(smoothMidi, targetMidi);
+        }
+    }
+
+    const rounded = Math.round(displayMidi);
     if (userPitchBlocks.length > 0) {
         const lastBlock = userPitchBlocks[userPitchBlocks.length - 1];
-        if (lastBlock.midi === midi && (time - lastBlock.endTime) < 0.15) {
+        if (Math.abs(lastBlock.midi - displayMidi) < 0.45 && (time - lastBlock.endTime) < 0.12) {
             lastBlock.endTime = time;
             lastBlock.duration = time - lastBlock.startTime;
+            lastBlock.midi = displayMidi;
             return;
         }
     }
 
     userPitchBlocks.push({
         startTime: time,
-        endTime: time + 0.05,
-        duration: 0.05,
-        midi: midi,
+        endTime: time + 0.04,
+        duration: 0.04,
+        midi: displayMidi,
+        roundedMidi: rounded,
         freq: freq
     });
 
-    if (userPitchBlocks.length > 400) {
+    if (userPitchBlocks.length > 600) {
         userPitchBlocks.shift();
     }
+}
+
+function findNearestNote(gt) {
+    if (!currentSong || !currentSong.notes || currentSong.notes.length === 0) return null;
+    let best = null;
+    let bestIdx = -1;
+    let bestD = 1e9;
+    for (let i = 0; i < currentSong.notes.length; i++) {
+        const n = currentSong.notes[i];
+        if (gt >= n.time && gt < (n.time + n.duration)) {
+            return { note: n, index: i, active: true };
+        }
+        const d = Math.min(Math.abs(gt - n.time), Math.abs(gt - (n.time + n.duration)));
+        if (d < bestD) {
+            bestD = d;
+            best = n;
+            bestIdx = i;
+        }
+    }
+    return best ? { note: best, index: bestIdx, active: false } : null;
 }
 
 function evaluatePerformance() {
     if (!currentSong || !currentSong.notes) return;
 
-    const activeNote = currentSong.notes.find(n => 
+    // 1. ガイド音再生（songTime基準）
+    const guideNote = currentSong.notes.find(n =>
         songTime >= n.time && songTime <= (n.time + n.duration)
     );
 
-    if (activeNote) {
-        const targetMidi = activeNote.midi + keyTranspose;
+    if (guideNote && guideSoundEnabled) {
+        const targetMidi = guideNote.midi + keyTranspose;
         const targetFreq = midiToFreq(targetMidi);
-        const noteUniqueId = `${activeNote.time}_${targetMidi}`;
+        const noteUniqueId = `${guideNote.time}_${targetMidi}`;
 
-        if (guideSoundEnabled) {
-            if (currentWaveform === 'piano') {
-                if (guideGain && audioCtx) guideGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.015);
-
-                // 新しい音符に入った瞬間にピアノを打鍵
-                if (lastPlayedNoteId !== noteUniqueId) {
-                    const remainDur = Math.max(0.15, (activeNote.time + activeNote.duration) - songTime);
-                    playWebAudioPiano(targetMidi, remainDur);
-                    lastPlayedNoteId = noteUniqueId;
-                }
-            } else if (guideGain && synthOsc) {
-                synthOsc.frequency.setTargetAtTime(targetFreq, audioCtx.currentTime, 0.015);
-                guideGain.gain.setTargetAtTime(0.18, audioCtx.currentTime, 0.015);
+        if (currentWaveform === 'piano') {
+            if (guideGain && audioCtx) guideGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.015);
+            if (lastPlayedNoteId !== noteUniqueId) {
+                const remainDur = Math.max(0.15, (guideNote.time + guideNote.duration) - songTime);
+                playWebAudioPiano(targetMidi, remainDur);
+                lastPlayedNoteId = noteUniqueId;
             }
-        }
-
-        if (currentSungFreq > 0) {
-            const centDiff = Math.abs(getCentsOffset(currentSungFreq, targetFreq));
-            totalFramesEvaluated++;
-            totalCentsDiff += centDiff;
-
-            let rating = 'MISS';
-            if (centDiff <= 25) {
-                rating = 'PERFECT';
-                perfectHits++;
-                currentScore += 100;
-            } else if (centDiff <= 55) {
-                rating = 'GOOD';
-                goodHits++;
-                currentScore += 50;
-            } else {
-                rating = 'MISS';
-            }
-
-            updateHUD(targetMidi, targetFreq, currentSungFreq, rating, centDiff);
-        } else {
-            updateHUD(targetMidi, targetFreq, 0, 'MISS', 0);
+        } else if (guideGain && synthOsc) {
+            synthOsc.frequency.setTargetAtTime(targetFreq, audioCtx.currentTime, 0.015);
+            guideGain.gain.setTargetAtTime(0.18, audioCtx.currentTime, 0.015);
         }
     } else {
-        // 休符（音符がない区間）
         if (guideGain && audioCtx) guideGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.015);
         if (lastPlayedNoteId !== null) {
             stopWebAudioPiano(0.08);
             lastPlayedNoteId = null;
         }
-        updateHUD(null, 0, currentSungFreq, 'READY', 0);
+    }
+
+    // 2. 採点評価（遅延補正後の gt = songTime - pkLatency 基準）
+    const gt = songTime - pkLatency;
+    const found = findNearestNote(gt);
+
+    if (found && found.active) {
+        const activeNote = found.note;
+        const targetMidi = activeNote.midi + keyTranspose;
+        const targetFreq = midiToFreq(targetMidi);
+        const elapsed = gt - activeNote.time;
+
+        let s = 0.0;
+        let centsSigned = 0;
+
+        if (pkSmoothMidi !== null) {
+            const d = foldDiff(pkSmoothMidi, targetMidi);
+            centsSigned = Math.round(d * 100);
+            s = pkFrameScore(Math.abs(centsSigned));
+        }
+
+        // 音符の頭の猶予(ONSET_GRACE)以内かつ0点なら減点しない
+        if (!(elapsed < PK_ONSET_GRACE && s === 0.0)) {
+            if (pkNoteStats[found.index]) {
+                pkNoteStats[found.index].sum += s;
+                pkNoteStats[found.index].cnt += 1;
+            }
+            pkTotalSum += s;
+            pkTotalCnt += 1;
+            totalFramesEvaluated = pkTotalCnt;
+            if (s >= 0.8) perfectHits++;
+            else if (s >= 0.4) goodHits++;
+        }
+
+        const base100 = pkTotalCnt > 0 ? (100.0 * pkTotalSum / pkTotalCnt) : 0;
+        currentScore = Math.round(base100 * 1000);
+
+        let rating = 'MISS';
+        if (pkSmoothMidi === null) rating = 'MISS';
+        else if (Math.abs(centsSigned) <= PK_FULL_SCORE_CENTS) rating = 'PERFECT';
+        else if (s > 0.0) rating = 'GOOD';
+
+        updateHUD(targetMidi, targetFreq, pkSmoothMidi !== null ? midiToFreq(pkSmoothMidi) : 0, rating, centsSigned);
+    } else {
+        updateHUD(null, 0, pkSmoothMidi !== null ? midiToFreq(pkSmoothMidi) : 0, 'READY', 0);
     }
 }
 
-function updateHUD(targetMidi, targetFreq, sungFreq, rating, centDiff) {
+function updateHUD(targetMidi, targetFreq, sungFreq, rating, signedCents) {
     const targetNoteEl = document.getElementById('targetNote');
     const targetHzEl = document.getElementById('targetHz');
     const sungNoteEl = document.getElementById('sungNote');
     const sungHzEl = document.getElementById('sungHz');
 
-    if (targetNoteEl) targetNoteEl.innerText = targetMidi ? midiToNoteName(targetMidi) : '--';
+    if (targetNoteEl) targetNoteEl.innerText = targetMidi !== null ? midiToNoteName(targetMidi) : '--';
     if (targetHzEl) targetHzEl.innerText = targetFreq ? `${Math.round(targetFreq)} Hz` : '0 Hz';
 
-    const sungMidi = freqToMidi(sungFreq);
-    if (sungNoteEl) sungNoteEl.innerText = sungMidi ? midiToNoteName(sungMidi) : '--';
+    if (sungNoteEl) sungNoteEl.innerText = pkSmoothMidi !== null ? midiToNoteName(pkSmoothMidi) : '--';
     if (sungHzEl) sungHzEl.innerText = sungFreq ? `${Math.round(sungFreq)} Hz` : '0 Hz';
 
     const badge = document.getElementById('ratingBadge');
@@ -684,70 +1033,22 @@ function updateHUD(targetMidi, targetFreq, sungFreq, rating, centDiff) {
     const indicator = document.getElementById('centIndicator');
     const centText = document.getElementById('centText');
     if (indicator && centText) {
-        if (sungFreq > 0 && targetFreq > 0) {
-            const cents = getCentsOffset(sungFreq, targetFreq);
-            const clampedCents = Math.max(-50, Math.min(50, cents));
+        if (pkSmoothMidi !== null && targetFreq > 0) {
+            const clampedCents = Math.max(-50, Math.min(50, signedCents));
             const posPercent = 50 + (clampedCents / 50) * 45;
             indicator.style.left = `${posPercent}%`;
-            centText.innerText = `${cents > 0 ? '+' : ''}${cents} Cent`;
+            centText.innerText = `${signedCents > 0 ? '+' : ''}${signedCents} Cent`;
         } else {
             indicator.style.left = `50%`;
             centText.innerText = `0 Cent`;
         }
     }
 
-    const acc = totalFramesEvaluated > 0 ? Math.round(((perfectHits + goodHits * 0.5) / totalFramesEvaluated) * 100) : 100;
+    const baseScore = pkTotalCnt > 0 ? (100.0 * pkTotalSum / pkTotalCnt) : 100.0;
     const accEl = document.getElementById('accuracyText');
     const liveScoreEl = document.getElementById('liveScore');
-    if (accEl) accEl.innerText = `${acc}%`;
+    if (accEl) accEl.innerText = `${baseScore.toFixed(1)}%`;
     if (liveScoreEl) liveScoreEl.innerText = String(currentScore).padStart(6, '0');
-}
-
-function detectVocalTechniques(freq) {
-    pitchBufferForTech.push({ freq, time: songTime });
-    if (pitchBufferForTech.length > 35) pitchBufferForTech.shift();
-    if (pitchBufferForTech.length < 20) return;
-
-    const recentFreqs = pitchBufferForTech.map(p => p.freq);
-    const avgFreq = recentFreqs.reduce((a, b) => a + b) / recentFreqs.length;
-    const maxDev = Math.max(...recentFreqs.map(f => Math.abs(f - avgFreq)));
-    
-    if (maxDev < 7) {
-        longToneFrames++;
-        if (longToneFrames === 40) {
-            techLongToneCount++;
-            triggerTechniquePopup("LONG TONE (ロングトーン)");
-            updateTechniquesUI();
-        }
-    } else {
-        longToneFrames = 0;
-    }
-
-    let directionChanges = 0;
-    for (let i = 2; i < recentFreqs.length; i++) {
-        const diff1 = recentFreqs[i - 1] - recentFreqs[i - 2];
-        const diff2 = recentFreqs[i] - recentFreqs[i - 1];
-        if ((diff1 > 0 && diff2 < 0) || (diff1 < 0 && diff2 > 0)) {
-            directionChanges++;
-        }
-    }
-    if (directionChanges >= 6 && maxDev > 8 && maxDev < 30) {
-        if (Math.random() < 0.04) {
-            techVibratoCount++;
-            triggerTechniquePopup("VIBRATO (ビブラート)");
-            updateTechniquesUI();
-        }
-    }
-
-    const firstHalfAvg = recentFreqs.slice(0, 10).reduce((a, b) => a + b) / 10;
-    const secondHalfAvg = recentFreqs.slice(10, 20).reduce((a, b) => a + b) / 10;
-    if (secondHalfAvg - firstHalfAvg > 20 && secondHalfAvg - firstHalfAvg < 50) {
-        if (Math.random() < 0.03) {
-            techSlideUpCount++;
-            triggerTechniquePopup("SHAKURI (しゃくり)");
-            updateTechniquesUI();
-        }
-    }
 }
 
 function updateTechniquesUI() {
@@ -759,16 +1060,6 @@ function updateTechniquesUI() {
     if (l) l.innerText = techLongToneCount;
     if (s) s.innerText = techSlideUpCount;
     if (f) f.innerText = techFallCount;
-}
-
-function triggerTechniquePopup(name) {
-    const layer = document.getElementById('techniqueToastLayer');
-    if (!layer) return;
-    const toast = document.createElement('div');
-    toast.className = "bg-neonMagenta text-slate-950 font-black font-mono px-2.5 py-1 text-xs rounded shadow-lg animate-bounce";
-    toast.innerText = `★ ${name}`;
-    layer.appendChild(toast);
-    setTimeout(() => toast.remove(), 1200);
 }
 
 /* Canvas Piano Roll Renderer */
@@ -808,6 +1099,7 @@ function renderPianoRoll() {
     const hitX = width * 0.25;
     const timeWindow = 5.0;
     const blockHeight = Math.max(10, Math.min(18, (height / midiSpan) * 0.75));
+    const gtNow = songTime - pkLatency;
 
     for (let m = minMidi; m <= maxMidi; m++) {
         const y = height - ((m - minMidi) / midiSpan) * height;
@@ -830,21 +1122,37 @@ function renderPianoRoll() {
         }
     }
 
-    // Render Target Guide Bars
+    // Render Target Guide Bars（通過後は達成率で色分け: pitch_karaoke_v2.py準拠）
     if (currentSong && currentSong.notes) {
-        currentSong.notes.forEach(note => {
+        currentSong.notes.forEach((note, idx) => {
             const targetMidi = note.midi + keyTranspose;
             const noteStartX = hitX + ((note.time - songTime) / timeWindow) * (width - hitX);
             const noteWidth = (note.duration / timeWindow) * (width - hitX);
             const noteY = height - ((targetMidi - minMidi) / midiSpan) * height;
 
             if (noteStartX + noteWidth > 0 && noteStartX < width) {
-                ctx.shadowColor = '#00f0ff';
+                const passed = gtNow >= (note.time + note.duration);
+                const stat = pkNoteStats[idx];
+                let barColor1 = '#00f0ff';
+                let barColor2 = '#0088ff';
+
+                if (passed && stat && stat.cnt > 0) {
+                    const ratio = stat.sum / stat.cnt;
+                    if (ratio >= 0.8) {
+                        barColor1 = '#2ecc71'; barColor2 = '#27ae60';
+                    } else if (ratio >= 0.5) {
+                        barColor1 = '#f1c40f'; barColor2 = '#f39c12';
+                    } else {
+                        barColor1 = '#e74c3c'; barColor2 = '#c0392b';
+                    }
+                }
+
+                ctx.shadowColor = barColor1;
                 ctx.shadowBlur = 8;
-                
+
                 const grad = ctx.createLinearGradient(noteStartX, 0, noteStartX + noteWidth, 0);
-                grad.addColorStop(0, '#00f0ff');
-                grad.addColorStop(1, '#0088ff');
+                grad.addColorStop(0, barColor1);
+                grad.addColorStop(1, barColor2);
                 ctx.fillStyle = grad;
 
                 ctx.beginPath();
@@ -861,14 +1169,14 @@ function renderPianoRoll() {
 
     // Render User Pitch Blocks
     userPitchBlocks.forEach(b => {
-        const blockStartX = hitX + ((b.startTime - songTime) / timeWindow) * (width - hitX);
+        const blockStartX = hitX + ((b.startTime - gtNow) / timeWindow) * (width - hitX);
         const blockWidth = Math.max(6, (b.duration / timeWindow) * (width - hitX));
         const blockY = height - ((b.midi - minMidi) / midiSpan) * height;
 
         if (blockStartX + blockWidth > 0 && blockStartX < width) {
             ctx.shadowColor = '#ff007f';
             ctx.shadowBlur = 10;
-            
+
             const userGrad = ctx.createLinearGradient(blockStartX, 0, blockStartX + blockWidth, 0);
             userGrad.addColorStop(0, '#ff007f');
             userGrad.addColorStop(1, '#ff55aa');
@@ -893,8 +1201,14 @@ function renderPianoRoll() {
     ctx.shadowBlur = 0;
 
     // Sparkle Particle
-    if (currentSungFreq > 0 && currentSungMidi) {
-        const sungY = height - ((currentSungMidi - minMidi) / midiSpan) * height;
+    if (pkSmoothMidi !== null) {
+        let dispMidi = pkSmoothMidi;
+        const near = findNearestNote(gtNow);
+        if (near) {
+            const tm = near.note.midi + keyTranspose;
+            dispMidi = tm + foldDiff(pkSmoothMidi, tm);
+        }
+        const sungY = height - ((dispMidi - minMidi) / midiSpan) * height;
         ctx.fillStyle = '#ffe600';
         ctx.shadowColor = '#ffe600';
         ctx.shadowBlur = 15;
@@ -964,40 +1278,67 @@ async function handleMidiUpload(event) {
     }
 }
 
-function showScoreModal() {
+async function showScoreModal() {
     const modal = document.getElementById('scoreModal');
     if (!modal) return;
     modal.classList.remove('hidden');
 
     const resSongTitle = document.getElementById('resSongTitle');
-    if (resSongTitle && currentSong) resSongTitle.innerText = `${currentSong.title}`;
+    if (resSongTitle && currentSong) {
+        resSongTitle.innerText = `${currentSong.title} - 高精度採点・表現力解析中...`;
+    }
 
-    const pitchAcc = totalFramesEvaluated > 0 ? Math.min(100, Math.round((perfectHits / totalFramesEvaluated) * 100)) : 80;
-    const rhythmVal = Math.min(100, Math.round(85 + Math.random() * 10));
-    const stabilityVal = Math.min(100, Math.round(80 + Math.random() * 15));
-    const techBonus = (techVibratoCount + techLongToneCount + techSlideUpCount + techFallCount) * 300;
+    try {
+        const res = await fetch('/api/score-v2', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                notes: currentSong.notes.map(n => ({
+                    midi: n.midi,
+                    time: n.time,
+                    duration: n.duration
+                })),
+                frames: pkRecordedFrames,
+                latency: pkLatency,
+                key_transpose: keyTranspose
+            })
+        });
+        const data = await res.json();
 
-    const finalScoreVal = Math.min(100, (pitchAcc * 0.5 + rhythmVal * 0.25 + stabilityVal * 0.25 + (techBonus / 1000))).toFixed(2);
-    const resFinalScore = document.getElementById('resFinalScore');
-    if (resFinalScore) resFinalScore.innerText = finalScoreVal;
+        // テクニックカウントを反映
+        techVibratoCount = data.counts.vib;
+        techSlideUpCount = data.counts.scoop;
+        techFallCount = data.counts.fall;
+        updateTechniquesUI();
 
-    let rank = 'B';
-    if (finalScoreVal >= 95) rank = 'SS';
-    else if (finalScoreVal >= 88) rank = 'S';
-    else if (finalScoreVal >= 78) rank = 'A';
-    const resRankBadge = document.getElementById('resRankBadge');
-    if (resRankBadge) resRankBadge.innerText = rank;
+        if (resSongTitle && currentSong) {
+            let titleText = `${currentSong.title} (平均ズレ ${data.med >= 0 ? '+' : ''}${data.med}c)`;
+            if (data.fit) {
+                pkLastFit = data.fit;
+                titleText += ` | 推奨: KEY ${data.fit.shift >= 0 ? '+' : ''}${data.fit.shift}・遅延 ${Math.round(data.fit.latency * 1000)}ms なら ${data.fit.score}点 [Kキーで適用]`;
+            }
+            resSongTitle.innerText = titleText;
+        }
 
-    const resPitchAcc = document.getElementById('resPitchAcc');
-    const resStability = document.getElementById('resStability');
-    const resRhythm = document.getElementById('resRhythm');
-    const resTechBonus = document.getElementById('resTechBonus');
-    if (resPitchAcc) resPitchAcc.innerText = `${pitchAcc}%`;
-    if (resStability) resStability.innerText = `${stabilityVal}%`;
-    if (resRhythm) resRhythm.innerText = `${rhythmVal}%`;
-    if (resTechBonus) resTechBonus.innerText = `+${techBonus} PTS`;
+        const resFinalScore = document.getElementById('resFinalScore');
+        const resRankBadge = document.getElementById('resRankBadge');
+        const resPitchAcc = document.getElementById('resPitchAcc');
+        const resStability = document.getElementById('resStability');
+        const resRhythm = document.getElementById('resRhythm');
+        const resTechBonus = document.getElementById('resTechBonus');
 
-    renderRadarChart(pitchAcc, rhythmVal, stabilityVal, Math.min(100, 70 + techBonus / 50));
+        if (resFinalScore) resFinalScore.innerText = data.total.toFixed(1);
+        if (resRankBadge) resRankBadge.innerText = data.rank;
+        if (resPitchAcc) resPitchAcc.innerText = `${data.base.toFixed(1)}点`;
+        if (resStability) resStability.innerText = `${data.stab.toFixed(0)}% (発声 ${data.voiced.toFixed(0)}%)`;
+        if (resRhythm) resRhythm.innerText = `ビ${data.counts.vib} / し${data.counts.scoop} / フ${data.counts.fall}`;
+        if (resTechBonus) resTechBonus.innerText = `+${data.bonus.toFixed(1)} 点`;
+
+        renderRadarChart(data.base, data.voiced, data.stab, data.expr);
+    } catch (e) {
+        console.error("score-v2 APIエラー:", e);
+        if (resSongTitle && currentSong) resSongTitle.innerText = currentSong.title;
+    }
 }
 
 function closeScoreModal() {
@@ -1005,7 +1346,7 @@ function closeScoreModal() {
     if (modal) modal.classList.add('hidden');
 }
 
-function renderRadarChart(pitch, rhythm, stability, tech) {
+function renderRadarChart(pitch, voiced, stability, expr) {
     const rCanvas = document.getElementById('radarCanvas');
     if (!rCanvas) return;
     const rCtx = rCanvas.getContext('2d');
@@ -1015,10 +1356,10 @@ function renderRadarChart(pitch, rhythm, stability, tech) {
     rCtx.clearRect(0, 0, W, H);
 
     const axes = [
-        { label: 'Pitch', value: pitch / 100 },
-        { label: 'Rhythm', value: rhythm / 100 },
-        { label: 'Stability', value: stability / 100 },
-        { label: 'Tech', value: tech / 100 }
+        { label: '音程', value: Math.min(1, pitch / 100) },
+        { label: '発声', value: Math.min(1, voiced / 100) },
+        { label: '安定感', value: Math.min(1, stability / 100) },
+        { label: '表現力', value: Math.min(1, expr / 100) }
     ];
 
     const angles = [0, Math.PI / 2, Math.PI, (3 * Math.PI) / 2];
@@ -1084,38 +1425,10 @@ function closeCustomToast() {
     if (toastModal) toastModal.classList.add('hidden');
 }
 
-/* 修正：初めに戻ったあと「一時停止（START待機）」状態にするリトライ関数 */
 window.retryGame = function() {
-  // 1. スコア表示モーダルを閉じる
-  closeScoreModal();
-
-  // 2. 音声再生の停止と巻き戻し（全初期化関数 stopSong を実行）
-  stopSong();
-
-  // 3. 進行時間・タイムスタンプの完全初期化
-  isPlaying = false;
-  songTime = 0;
-  lastTimestamp = 0;
-
-  // 4. スコア・歌唱軌跡データをクリア
-  userPitchBlocks = [];
-  currentScore = 0;
-  totalFramesEvaluated = 0;
-  perfectHits = 0;
-  goodHits = 0;
-  totalCentsDiff = 0;
-  techVibratoCount = 0;
-  techLongToneCount = 0;
-  techSlideUpCount = 0;
-  techFallCount = 0;
-
-  // 5. UI（HUDおよびテクニック表示）を初期状態にセット
-  updateHUD(null, 0, 0, 'READY', 0);
-  updateTechniquesUI();
-
-  // 6. 再生ボタンの表示を「START」に戻す
-  const playIcon = document.getElementById('playIcon');
-  const playText = document.getElementById('playText');
-  if (playIcon) playIcon.className = 'fa-solid fa-play';
-  if (playText) playText.innerText = 'START';
+    closeScoreModal();
+    stopSong();
+    isPlaying = false;
+    songTime = 0;
+    lastTimestamp = 0;
 };
