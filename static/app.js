@@ -884,18 +884,23 @@ function recordUserPitchBlock(time, smoothMidi, freq) {
     const rounded = Math.round(displayMidi);
     if (userPitchBlocks.length > 0) {
         const lastBlock = userPitchBlocks[userPitchBlocks.length - 1];
-        if (Math.abs(lastBlock.midi - displayMidi) < 0.45 && (time - lastBlock.endTime) < 0.12) {
-            lastBlock.endTime = time;
-            lastBlock.duration = time - lastBlock.startTime;
-            lastBlock.midi = displayMidi;
+        const gap = time - lastBlock.endTime;
+        const pitchDiff = Math.abs(lastBlock.midi - displayMidi);
+
+        // 0.25秒以内の途切れ かつ 半音0.85以内の揺れなら同じバーとして延長する
+        if (gap >= -0.05 && gap < 0.25 && pitchDiff < 0.85) {
+            lastBlock.endTime = Math.max(lastBlock.endTime, time + 0.03);
+            lastBlock.duration = lastBlock.endTime - lastBlock.startTime;
+            // バーの高さがガタつかないよう緩やかに追従
+            lastBlock.midi = lastBlock.midi * 0.7 + displayMidi * 0.3;
             return;
         }
     }
 
     userPitchBlocks.push({
         startTime: time,
-        endTime: time + 0.04,
-        duration: 0.04,
+        endTime: time + 0.06,
+        duration: 0.06,
         midi: displayMidi,
         roundedMidi: rounded,
         freq: freq
