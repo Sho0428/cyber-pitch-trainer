@@ -871,36 +871,56 @@ function gameLoop(timestamp) {
 }
 
 function recordUserPitchBlock(time, smoothMidi, freq) {
-    // オクターブ補正した表示位置をお手本に合わせる
     let displayMidi = smoothMidi;
+    let snappedToGuide = false;
+
+    // 1. お手本の青いバーへの吸着（カラオケ風のマグネット補正）
     if (currentSong && currentSong.notes) {
         const nearNote = findNearestNote(time);
         if (nearNote) {
             const targetMidi = nearNote.note.midi + keyTranspose;
-            displayMidi = targetMidi + foldDiff(smoothMidi, targetMidi);
+            const diff = foldDiff(smoothMidi, targetMidi); // 半音単位の差
+
+            if (Math.abs(diff) <= 0.65) {
+                // ±65セント以内なら青いバーにピタッと重ねる
+                displayMidi = targetMidi;
+                snappedToGuide = true;
+            } else if (Math.abs(diff) <= 1.35) {
+                // ±1.35半音以内なら青いバー側へ70%引き寄せる（少しズレた表現を残しつつ近づける）
+                displayMidi = targetMidi + diff * 0.3;
+                snappedToGuide = true;
+            } else {
+                displayMidi = targetMidi + diff;
+            }
         }
     }
 
     const rounded = Math.round(displayMidi);
+
+    // 2. 前のバーと繋げて1本の長い線にする
     if (userPitchBlocks.length > 0) {
         const lastBlock = userPitchBlocks[userPitchBlocks.length - 1];
         const gap = time - lastBlock.endTime;
         const pitchDiff = Math.abs(lastBlock.midi - displayMidi);
 
-        // 0.25秒以内の途切れ かつ 半音0.85以内の揺れなら同じバーとして延長する
-        if (gap >= -0.05 && gap < 0.25 && pitchDiff < 0.85) {
-            lastBlock.endTime = Math.max(lastBlock.endTime, time + 0.03);
+        // 0.35秒以内の途切れ かつ 半音1.5以内の変化なら、点にせず1本のバーとして延長
+        if (gap >= -0.05 && gap < 0.35 && pitchDiff < 1.5) {
+            lastBlock.endTime = Math.max(lastBlock.endTime, time + 0.04);
             lastBlock.duration = lastBlock.endTime - lastBlock.startTime;
-            // バーの高さがガタつかないよう緩やかに追従
-            lastBlock.midi = lastBlock.midi * 0.7 + displayMidi * 0.3;
+            // スナップ中はお手本の高さに固定し、それ以外は滑らかに追従
+            lastBlock.midi = snappedToGuide
+                ? (lastBlock.midi * 0.4 + displayMidi * 0.6)
+                : (lastBlock.midi * 0.8 + displayMidi * 0.2);
+            lastBlock.roundedMidi = Math.round(lastBlock.midi);
             return;
         }
     }
 
+    // 新しいバーを開始（最初から少し長めの幅を持たせて点になるのを防ぐ）
     userPitchBlocks.push({
         startTime: time,
-        endTime: time + 0.06,
-        duration: 0.06,
+        endTime: time + 0.10,
+        duration: 0.10,
         midi: displayMidi,
         roundedMidi: rounded,
         freq: freq
