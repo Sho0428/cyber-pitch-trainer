@@ -30,23 +30,23 @@ function getCentsOffset(sungFreq, targetFreq) {
 // =====================================================
 //  pitch_karaoke_v2.py 設定パラメータ
 // =====================================================
-const PK_WINDOW = 0.08;
-const PK_CLARITY_THRESHOLD = 0.45; // 0.65 → 0.50 に下げて声を途切れにくくする
-const PK_FMIN = 80;
-const PK_FMAX = 850;               // 1000 → 850 に下げて高い倍音の誤検出を減らす
-const PK_BAND_LO = 70;
-const PK_BAND_HI = 1000;           // 1200 → 1000 に調整
+const PK_WINDOW = 0.09;            // 0.08 → 0.09 に少し広げて低い声の周期を確実に捉える
+const PK_CLARITY_THRESHOLD = 0.42; // 鼻歌は倍音が少なく明瞭度が低めに出るため 0.42 に緩和
+const PK_FMIN = 55;                // 80 → 55Hz に下げて、1〜2オクターブ下の低い鼻歌も拾う
+const PK_FMAX = 850;
+const PK_BAND_LO = 50;             // 70 → 50Hz に下げて低音域をカットしないようにする
+const PK_BAND_HI = 1000;
 
 const PK_CALIB_SEC = 1.0;
-const PK_NOISE_MARGIN = 1.3;       // 2.0 → 1.4 に下げて小さい声もキープする
-const PK_MIN_VOL_THRESHOLD = 0.00002;
+const PK_NOISE_MARGIN = 1.3;
+const PK_MIN_VOL_THRESHOLD = 0.000015; // 鼻歌は声量が小さいため下限をさらに下げる
 const PK_MAX_VOL_THRESHOLD = 0.015;
-const PK_HYST = 0.40;              // 0.6 → 0.45 に下げて一度出た声を最後まで維持する
-const PK_MIN_VOICED_FRAMES = 1;    // 3 → 2 に下げて反応を早くする
+const PK_HYST = 0.40;
+const PK_MIN_VOICED_FRAMES = 1;
 
-const PK_MEDIAN_N = 9;             // 5 → 7 に増やして突発的な上下飛びを吸収
-const PK_EMA_ALPHA = 0.18;         // 0.4 → 0.25 に下げて横線を滑らかにキープ
-const PK_JUMP_SEMI = 4.0;          // 1.5 → 3.5 に上げて倍音による瞬間ジャンプを無視
+const PK_MEDIAN_N = 9;
+const PK_EMA_ALPHA = 0.18;
+const PK_JUMP_SEMI = 4.0;
 const PK_MAX_MISS = 20;
 
 const PK_FULL_SCORE_CENTS = 40;
@@ -874,19 +874,20 @@ function recordUserPitchBlock(time, smoothMidi, freq) {
     let displayMidi = smoothMidi;
     let snappedToGuide = false;
 
-    // 1. お手本の青いバーへの吸着（カラオケ風のマグネット補正）
+    // 1. オクターブ違い（-12, -24, +12など）を自動吸収し、お手本の青いバーへ吸着させる
     if (currentSong && currentSong.notes) {
         const nearNote = findNearestNote(time);
         if (nearNote) {
             const targetMidi = nearNote.note.midi + keyTranspose;
-            const diff = foldDiff(smoothMidi, targetMidi); // 半音単位の差
+            // foldDiff により、何オクターブ下でも -6.0 〜 +6.0 半音の差に正規化される
+            const diff = foldDiff(smoothMidi, targetMidi);
 
-            if (Math.abs(diff) <= 0.65) {
-                // ±65セント以内なら青いバーにピタッと重ねる
+            if (Math.abs(diff) <= 0.70) {
+                // ±70セント以内なら青いバーにピタッと重ねる（オク下でも完全に重なる）
                 displayMidi = targetMidi;
                 snappedToGuide = true;
-            } else if (Math.abs(diff) <= 1.35) {
-                // ±1.35半音以内なら青いバー側へ70%引き寄せる（少しズレた表現を残しつつ近づける）
+            } else if (Math.abs(diff) <= 1.50) {
+                // ±1.5半音以内なら青いバー側へ70%引き寄せる
                 displayMidi = targetMidi + diff * 0.3;
                 snappedToGuide = true;
             } else {
@@ -901,22 +902,21 @@ function recordUserPitchBlock(time, smoothMidi, freq) {
     if (userPitchBlocks.length > 0) {
         const lastBlock = userPitchBlocks[userPitchBlocks.length - 1];
         const gap = time - lastBlock.endTime;
-        const pitchDiff = Math.abs(lastBlock.midi - displayMidi);
+        // オクターブを揃えた上で高さの差を計算
+        const pitchDiff = Math.abs(foldDiff(displayMidi, lastBlock.midi));
 
-        // 0.35秒以内の途切れ かつ 半音1.5以内の変化なら、点にせず1本のバーとして延長
         if (gap >= -0.05 && gap < 0.35 && pitchDiff < 1.5) {
             lastBlock.endTime = Math.max(lastBlock.endTime, time + 0.04);
             lastBlock.duration = lastBlock.endTime - lastBlock.startTime;
-            // スナップ中はお手本の高さに固定し、それ以外は滑らかに追従
+            const alignedMidi = lastBlock.midi + foldDiff(displayMidi, lastBlock.midi);
             lastBlock.midi = snappedToGuide
-                ? (lastBlock.midi * 0.4 + displayMidi * 0.6)
-                : (lastBlock.midi * 0.8 + displayMidi * 0.2);
+                ? (lastBlock.midi * 0.4 + alignedMidi * 0.6)
+                : (lastBlock.midi * 0.8 + alignedMidi * 0.2);
             lastBlock.roundedMidi = Math.round(lastBlock.midi);
             return;
         }
     }
 
-    // 新しいバーを開始（最初から少し長めの幅を持たせて点になるのを防ぐ）
     userPitchBlocks.push({
         startTime: time,
         endTime: time + 0.10,
@@ -930,7 +930,6 @@ function recordUserPitchBlock(time, smoothMidi, freq) {
         userPitchBlocks.shift();
     }
 }
-
 function findNearestNote(gt) {
     if (!currentSong || !currentSong.notes || currentSong.notes.length === 0) return null;
     let best = null;
