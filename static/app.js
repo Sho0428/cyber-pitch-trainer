@@ -182,7 +182,6 @@ function applyRecommendedFit() {
     showCustomToast("APPLIED", `推奨設定（KEY: ${keyTranspose >= 0 ? '+' : ''}${keyTranspose} / 遅延: ${Math.round(pkLatency * 1000)}ms）を適用しました。`);
 }
 
-// JSONファイルから曲データをロード
 async function loadSongsJson() {
     try {
         const response = await fetch('/songs.json');
