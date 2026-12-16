@@ -212,9 +212,9 @@ function populateSongSelect() {
 function changeSong(index) {
     stopSong();
     currentSong = songs[index];
-    if (currentSong && currentSong.audio_url) {
-        audioPlayer.src = currentSong.audio_url;
-    } else {
+    const titleEl = document.getElementById('currentTrackTitle');
+    if (titleEl && currentSong) titleEl.innerText = currentSong.title;
+    else {
         audioPlayer.src = '';
     }
     const bpmSlider = document.getElementById('bpmSlider');
@@ -1108,7 +1108,7 @@ function renderPianoRoll() {
     const width = canvas.width;
     const height = canvas.height;
 
-    ctx.fillStyle = '#060811';
+    ctx.fillStyle = '#0b0e14';
     ctx.fillRect(0, 0, width, height);
 
     let minMidi = 55, maxMidi = 77;
