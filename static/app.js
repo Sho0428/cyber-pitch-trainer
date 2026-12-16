@@ -1219,7 +1219,7 @@ function renderPianoRoll() {
         });
     }
 
-    // 2. ユーザーの歌声バー描画（基本はピンク、青いバーに重なった部分だけ黄色＋キラキラに置換）
+// 2. ユーザーの歌声バー描画（重なった部分はピンクの光ごと完全に消し、黄色＋キラキラに置換）
     const userBarHeight = blockHeight * 0.72;
     userPitchBlocks.forEach((b) => {
         const blockStartX = hitX + ((b.startTime - gtNow) / timeWindow) * (width - hitX);
@@ -1228,20 +1228,6 @@ function renderPianoRoll() {
         const barTop = blockY - userBarHeight / 2;
 
         if (blockStartX + blockWidth <= 0 || blockStartX >= width) return;
-
-        // ベース：ピンクの歌声バー
-        ctx.save();
-        ctx.shadowColor = '#f43f5e';
-        ctx.shadowBlur = 10;
-        const userGrad = ctx.createLinearGradient(blockStartX, 0, blockStartX + blockWidth, 0);
-        userGrad.addColorStop(0, '#ff007f');
-        userGrad.addColorStop(1, '#fb7185');
-        ctx.fillStyle = userGrad;
-
-        ctx.beginPath();
-        ctx.roundRect(blockStartX, barTop, blockWidth, userBarHeight, 4);
-        ctx.fill();
-        ctx.restore();
 
         // この歌声バーと重なっている青いガイドバーの区間を抽出
         const overlaps = [];
@@ -1252,7 +1238,6 @@ function renderPianoRoll() {
                 const noteStart = note.time;
                 const noteEnd = note.time + note.duration;
 
-                // 時間帯が重なっており、音程も一致（±0.75半音以内、オクターブ違い許容）
                 if (b.endTime > noteStart && b.startTime < noteEnd) {
                     if (Math.abs(foldDiff(b.midi, targetMidi)) <= 0.75) {
                         const ovStart = Math.max(b.startTime, noteStart);
@@ -1265,20 +1250,43 @@ function renderPianoRoll() {
             }
         }
 
-        // 重なった部分だけをピンクから黄色（ゴールド）＋キラキラに置き換え
-        if (overlaps.length > 0) {
-            ctx.save();
-            // 歌声バーの角丸形でクリッピング
-            ctx.beginPath();
-            ctx.roundRect(blockStartX, barTop, blockWidth, userBarHeight, 4);
-            ctx.clip();
+        const bSpan = Math.max(0.001, b.endTime - b.startTime);
 
-            const bSpan = Math.max(0.001, b.endTime - b.startTime);
+        // ベース：重なっていない部分だけピンク（本体＋ピンクの光）を描画
+        ctx.save();
+        if (overlaps.length > 0) {
+            // 歌声バー全体から「重なった区間」をくり抜いたパスでクリッピング
+            ctx.beginPath();
+            ctx.rect(blockStartX - 20, barTop - 20, blockWidth + 40, userBarHeight + 40);
+            overlaps.forEach((ov) => {
+                const ovStartX = blockStartX + ((ov.start - b.startTime) / bSpan) * blockWidth;
+                const ovW = Math.max(3, ((ov.end - ov.start) / bSpan) * blockWidth);
+                // 反時計回り(true)で矩形を追加して穴を開ける
+                ctx.rect(ovStartX + ovW, barTop - 20, -ovW, userBarHeight + 40);
+            });
+            ctx.clip();
+        }
+
+        ctx.shadowColor = '#f43f5e';
+        ctx.shadowBlur = 10;
+        const userGrad = ctx.createLinearGradient(blockStartX, 0, blockStartX + blockWidth, 0);
+        userGrad.addColorStop(0, '#ff007f');
+        userGrad.addColorStop(1, '#fb7185');
+        ctx.fillStyle = userGrad;
+
+        ctx.beginPath();
+        ctx.roundRect(blockStartX, barTop, blockWidth, userBarHeight, 4);
+        ctx.fill();
+        ctx.restore();
+
+        // 重なった部分だけ黄色（ゴールド）＋黄色の光＋キラキラを描画
+        if (overlaps.length > 0) {
             overlaps.forEach((ov) => {
                 const ovStartX = blockStartX + ((ov.start - b.startTime) / bSpan) * blockWidth;
                 const ovW = Math.max(3, ((ov.end - ov.start) / bSpan) * blockWidth);
 
-                // 黄色（ゴールド）でピンクを上書き
+                // 外側にも黄色の光（シャドウ）を綺麗に出す
+                ctx.save();
                 ctx.shadowColor = '#facc15';
                 ctx.shadowBlur = 14;
                 const goldGrad = ctx.createLinearGradient(ovStartX, barTop, ovStartX, barTop + userBarHeight);
@@ -1286,7 +1294,11 @@ function renderPianoRoll() {
                 goldGrad.addColorStop(0.5, '#facc15');
                 goldGrad.addColorStop(1, '#eab308');
                 ctx.fillStyle = goldGrad;
-                ctx.fillRect(ovStartX, barTop, ovW, userBarHeight);
+
+                ctx.beginPath();
+                ctx.roundRect(ovStartX, barTop, ovW, userBarHeight, 4);
+                ctx.fill();
+                ctx.restore();
 
                 // 黄色に置き換わった区間の上でキラキラ星が瞬く
                 const sparkleCount = Math.max(1, Math.floor(ovW / 20));
@@ -1300,8 +1312,6 @@ function renderPianoRoll() {
                     }
                 }
             });
-
-            ctx.restore();
         }
     });
 
