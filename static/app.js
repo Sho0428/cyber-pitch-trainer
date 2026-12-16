@@ -102,6 +102,7 @@ let pkNoteStats = [];      // 各音符の { sum, cnt, tech }
 let pkLastFit = null;
 
 let userPitchBlocks = [];
+let sparkleParticles = [];
 
 let currentScore = 0;
 let totalFramesEvaluated = 0;
@@ -785,6 +786,7 @@ function stopSong() {
         audioPlayer.pause();
         audioPlayer.currentTime = 0;
     }
+    sparkleParticles = [];
     songTime = 0;
     userPitchBlocks = [];
     currentScore = 0;
@@ -1102,12 +1104,53 @@ function resizeCanvas() {
     canvas.height = canvas.parentElement.clientHeight;
 }
 
+function spawnSparkles(x, y, count = 3) {
+    for (let i = 0; i < count; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 15 + Math.random() * 45;
+        sparkleParticles.push({
+            x: x + (Math.random() - 0.5) * 6,
+            y: y + (Math.random() - 0.5) * 10,
+            vx: Math.cos(angle) * speed - 18, // 少し左へ流れる
+            vy: Math.sin(angle) * speed - 10,
+            size: 1.5 + Math.random() * 2.5,
+            life: 1.0,
+            decay: 0.025 + Math.random() * 0.03,
+            isStar: Math.random() > 0.45
+        });
+    }
+    if (sparkleParticles.length > 160) {
+        sparkleParticles.splice(0, sparkleParticles.length - 160);
+    }
+}
+
+function drawFourPointStar(ctx, cx, cy, outerR, innerR, color, alpha) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.fillStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+        const r = i % 2 === 0 ? outerR : innerR;
+        const a = (i * Math.PI) / 4;
+        const px = cx + Math.cos(a) * r;
+        const py = cy + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+}
+
 function renderPianoRoll() {
     if (!canvas || !ctx) return;
 
     const width = canvas.width;
     const height = canvas.height;
 
+    // ミニマルダーク背景
     ctx.fillStyle = '#0b0e14';
     ctx.fillRect(0, 0, width, height);
 
@@ -1121,14 +1164,16 @@ function renderPianoRoll() {
     const midiSpan = maxMidi - minMidi;
     const hitX = width * 0.25;
     const timeWindow = 5.0;
-    const blockHeight = Math.max(10, Math.min(18, (height / midiSpan) * 0.75));
+    const blockHeight = Math.max(11, Math.min(18, (height / midiSpan) * 0.75));
     const gtNow = songTime - pkLatency;
+    const nowSec = performance.now() / 1000;
 
+    // グリッド線＆音名ラベル
     for (let m = minMidi; m <= maxMidi; m++) {
         const y = height - ((m - minMidi) / midiSpan) * height;
         const isAccidental = [1, 3, 6, 8, 10].includes(m % 12);
 
-        ctx.fillStyle = isAccidental ? 'rgba(18, 24, 41, 0.45)' : 'rgba(10, 13, 24, 0.2)';
+        ctx.fillStyle = isAccidental ? 'rgba(19, 23, 34, 0.45)' : 'rgba(11, 14, 20, 0.2)';
         ctx.fillRect(0, y - (height / midiSpan), width, height / midiSpan);
 
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
@@ -1141,104 +1186,187 @@ function renderPianoRoll() {
         if (m % 12 === 0 || m === minMidi) {
             ctx.fillStyle = '#475569';
             ctx.font = '10px monospace';
-            ctx.fillText(midiToNoteName(m), 6, y - 3);
+            ctx.fillText(midiToNoteName(m), 10, y - 3);
         }
     }
 
-    // Render Target Guide Bars（通過後は達成率で色分け: pitch_karaoke_v2.py準拠）
+    // 1. ガイドバー描画 ＋ 歌声が重なった部分だけ黄色＆キラキラにする
     if (currentSong && currentSong.notes) {
-        currentSong.notes.forEach((note, idx) => {
+        currentSong.notes.forEach((note) => {
             const targetMidi = note.midi + keyTranspose;
-            const noteStartX = hitX + ((note.time - songTime) / timeWindow) * (width - hitX);
-            const noteWidth = (note.duration / timeWindow) * (width - hitX);
+            const noteStart = note.time;
+            const noteEnd = note.time + note.duration;
+
+            const noteStartX = hitX + ((noteStart - songTime) / timeWindow) * (width - hitX);
+            const noteWidth = Math.max(6, (note.duration / timeWindow) * (width - hitX));
             const noteY = height - ((targetMidi - minMidi) / midiSpan) * height;
+            const barTop = noteY - blockHeight / 2;
 
-            if (noteStartX + noteWidth > 0 && noteStartX < width) {
-                const passed = gtNow >= (note.time + note.duration);
-                const stat = pkNoteStats[idx];
-                let barColor1 = '#00f0ff';
-                let barColor2 = '#0088ff';
+            if (noteStartX + noteWidth <= 0 || noteStartX >= width) return;
 
-                if (passed && stat && stat.cnt > 0) {
-                    const ratio = stat.sum / stat.cnt;
-                    if (ratio >= 0.8) {
-                        barColor1 = '#2ecc71'; barColor2 = '#27ae60';
-                    } else if (ratio >= 0.5) {
-                        barColor1 = '#f1c40f'; barColor2 = '#f39c12';
-                    } else {
-                        barColor1 = '#e74c3c'; barColor2 = '#c0392b';
+            // ベースのガイドバー（シアンブルー）
+            ctx.save();
+            ctx.shadowColor = '#38bdf8';
+            ctx.shadowBlur = 6;
+            const baseGrad = ctx.createLinearGradient(noteStartX, 0, noteStartX + noteWidth, 0);
+            baseGrad.addColorStop(0, '#38bdf8');
+            baseGrad.addColorStop(1, '#0284c7');
+            ctx.fillStyle = baseGrad;
+            ctx.beginPath();
+            ctx.roundRect(noteStartX, barTop, noteWidth, blockHeight, 4);
+            ctx.fill();
+            ctx.restore();
+
+            // 歌声が重なっている区間を抽出して黄色に上書き描画
+            const overlaps = [];
+            for (let i = 0; i < userPitchBlocks.length; i++) {
+                const b = userPitchBlocks[i];
+                // 音程がガイドバーと一致（±0.75半音以内、オクターブ違いも許容）
+                if (Math.abs(foldDiff(b.midi, targetMidi)) <= 0.75) {
+                    const ovStart = Math.max(noteStart, b.startTime);
+                    const ovEnd = Math.min(noteEnd, b.endTime);
+                    if (ovEnd > ovStart) {
+                        overlaps.push({ start: ovStart, end: ovEnd });
                     }
                 }
-
-                ctx.shadowColor = barColor1;
-                ctx.shadowBlur = 8;
-
-                const grad = ctx.createLinearGradient(noteStartX, 0, noteStartX + noteWidth, 0);
-                grad.addColorStop(0, barColor1);
-                grad.addColorStop(1, barColor2);
-                ctx.fillStyle = grad;
-
-                ctx.beginPath();
-                ctx.roundRect(noteStartX, noteY - blockHeight / 2, Math.max(6, noteWidth), blockHeight, 3);
-                ctx.fill();
-
-                ctx.shadowBlur = 0;
-                ctx.fillStyle = '#090d16';
-                ctx.font = 'bold 9px monospace';
-                ctx.fillText(midiToNoteName(targetMidi), noteStartX + 3, noteY + 3);
             }
+
+            if (overlaps.length > 0) {
+                ctx.save();
+                // ガイドバーの角丸枠でクリッピング
+                ctx.beginPath();
+                ctx.roundRect(noteStartX, barTop, noteWidth, blockHeight, 4);
+                ctx.clip();
+
+                overlaps.forEach((ov) => {
+                    const ovStartX = hitX + ((ov.start - noteStart) / note.duration) * noteWidth;
+                    const ovW = Math.max(3, ((ov.end - ov.start) / note.duration) * noteWidth);
+
+                    // 黄金グラデーション＋発光
+                    ctx.shadowColor = '#facc15';
+                    ctx.shadowBlur = 14;
+                    const goldGrad = ctx.createLinearGradient(ovStartX, barTop, ovStartX, barTop + blockHeight);
+                    goldGrad.addColorStop(0, '#fef08a');
+                    goldGrad.addColorStop(0.5, '#facc15');
+                    goldGrad.addColorStop(1, '#eab308');
+                    ctx.fillStyle = goldGrad;
+                    ctx.fillRect(ovStartX, barTop, ovW, blockHeight);
+
+                    // 黄色く塗られたバーの上を走るキラキラ星エフェクト
+                    const sparkleCount = Math.max(1, Math.floor(ovW / 24));
+                    for (let s = 0; s < sparkleCount; s++) {
+                        const phase = (nowSec * 3.2 + s * 1.7 + ov.start * 5) % 1;
+                        const sx = ovStartX + ((s + 0.5) / sparkleCount) * ovW;
+                        const sy = noteY + Math.sin(nowSec * 6 + s * 2.3) * (blockHeight * 0.28);
+                        const starScale = Math.sin(phase * Math.PI);
+                        if (starScale > 0.15) {
+                            drawFourPointStar(ctx, sx, sy, 4.5 * starScale, 1.3 * starScale, '#ffffff', starScale);
+                        }
+                    }
+                });
+
+                ctx.restore();
+            }
+
+            // 音名テキスト
+            ctx.fillStyle = overlaps.length > 0 ? '#1e1b04' : '#090d16';
+            ctx.font = 'bold 9px monospace';
+            ctx.fillText(midiToNoteName(targetMidi), noteStartX + 4, noteY + 3);
         });
     }
 
-    // Render User Pitch Blocks
-    userPitchBlocks.forEach(b => {
+    // 2. ユーザーの歌声軌跡（細めの発光ライン／バー）
+    userPitchBlocks.forEach((b) => {
         const blockStartX = hitX + ((b.startTime - gtNow) / timeWindow) * (width - hitX);
         const blockWidth = Math.max(6, (b.duration / timeWindow) * (width - hitX));
         const blockY = height - ((b.midi - minMidi) / midiSpan) * height;
 
         if (blockStartX + blockWidth > 0 && blockStartX < width) {
-            ctx.shadowColor = '#ff007f';
-            ctx.shadowBlur = 10;
-
+            ctx.save();
+            ctx.shadowColor = '#f43f5e';
+            ctx.shadowBlur = 8;
             const userGrad = ctx.createLinearGradient(blockStartX, 0, blockStartX + blockWidth, 0);
-            userGrad.addColorStop(0, '#ff007f');
-            userGrad.addColorStop(1, '#ff55aa');
+            userGrad.addColorStop(0, 'rgba(244, 63, 94, 0.85)');
+            userGrad.addColorStop(1, 'rgba(251, 113, 133, 0.85)');
             ctx.fillStyle = userGrad;
 
             ctx.beginPath();
-            ctx.roundRect(blockStartX, blockY - blockHeight / 2, blockWidth, blockHeight, 3);
+            ctx.roundRect(blockStartX, blockY - (blockHeight * 0.45) / 2, blockWidth, blockHeight * 0.45, 3);
             ctx.fill();
-            ctx.shadowBlur = 0;
+            ctx.restore();
         }
     });
 
-    // Hit Playhead Line
-    ctx.shadowColor = '#ff2a6d';
-    ctx.shadowBlur = 12;
-    ctx.strokeStyle = '#ff2a6d';
+    // 3. 判定ライン（プレイヘッド）
+    ctx.save();
+    ctx.shadowColor = '#38bdf8';
+    ctx.shadowBlur = 10;
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(hitX, 0);
     ctx.lineTo(hitX, height);
     ctx.stroke();
-    ctx.shadowBlur = 0;
+    ctx.restore();
 
-    // Sparkle Particle
+    // 4. 現在の歌声ヘッド＆ヒット時のキラキラパーティクル発生
     if (pkSmoothMidi !== null) {
         let dispMidi = pkSmoothMidi;
+        let isHittingGuide = false;
         const near = findNearestNote(gtNow);
+
         if (near) {
             const tm = near.note.midi + keyTranspose;
-            dispMidi = tm + foldDiff(pkSmoothMidi, tm);
+            const diff = foldDiff(pkSmoothMidi, tm);
+            dispMidi = tm + diff;
+            if (near.active && Math.abs(diff) <= 0.75) {
+                isHittingGuide = true;
+            }
         }
+
         const sungY = height - ((dispMidi - minMidi) / midiSpan) * height;
-        ctx.fillStyle = '#ffe600';
-        ctx.shadowColor = '#ffe600';
+
+        // ガイドバーに重なっている瞬間は判定ラインからキラキラ粒子を放出！
+        if (isPlaying && isHittingGuide) {
+            spawnSparkles(hitX, sungY, 2);
+            drawFourPointStar(ctx, hitX, sungY, 9, 2.5, '#fef08a', 0.95);
+        }
+
+        ctx.save();
+        ctx.fillStyle = isHittingGuide ? '#fde047' : '#fb7185';
+        ctx.shadowColor = isHittingGuide ? '#facc15' : '#f43f5e';
         ctx.shadowBlur = 15;
         ctx.beginPath();
-        ctx.arc(hitX, sungY, 5, 0, Math.PI * 2);
+        ctx.arc(hitX, sungY, isHittingGuide ? 5.5 : 4.5, 0, Math.PI * 2);
         ctx.fill();
-        ctx.shadowBlur = 0;
+        ctx.restore();
+    }
+
+    // 5. 飛び散るキラキラパーティクルの更新と描画
+    for (let i = sparkleParticles.length - 1; i >= 0; i--) {
+        const p = sparkleParticles[i];
+        p.x += p.vx * 0.016;
+        p.y += p.vy * 0.016;
+        p.life -= p.decay;
+
+        if (p.life <= 0) {
+            sparkleParticles.splice(i, 1);
+            continue;
+        }
+
+        if (p.isStar) {
+            drawFourPointStar(ctx, p.x, p.y, p.size * 2.2 * p.life, p.size * 0.6 * p.life, '#fef08a', p.life);
+        } else {
+            ctx.save();
+            ctx.globalAlpha = p.life;
+            ctx.fillStyle = '#fde047';
+            ctx.shadowColor = '#facc15';
+            ctx.shadowBlur = 6;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+        }
     }
 }
 
